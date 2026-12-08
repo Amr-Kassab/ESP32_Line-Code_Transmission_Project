@@ -176,10 +176,13 @@ static void transmit(const char *text, line_code_type mode)
 {
     uint64_t current_edge = timer_get_us();
     send_byte((uint8_t)PREAMBLE_BYTE , mode , &current_edge);
-    send_byte((uint8_t)263 , mode , &current_edge);
-    send_byte((uint8_t)263 , mode , &current_edge);
+    send_byte((uint8_t)PREAMBLE_BYTE , mode , &current_edge);
+
+    send_byte((uint8_t)236 , mode , &current_edge);
+    send_byte((uint8_t)161 , mode , &current_edge);
 
 
+     for(int i = 21 ;i>0 ; i--){
 
     for (size_t i = 0; i < strlen(text); i++)
     {
@@ -189,6 +192,7 @@ static void transmit(const char *text, line_code_type mode)
     }
 
     gpio_write_pin(AUDIO_GPIO, LOW);
+}
 }
 static void display(const char *text, line_code_type mode)
 {
@@ -202,7 +206,9 @@ static void display(const char *text, line_code_type mode)
         //display_byte(END_BYTE, mode, &current_edge);
     }
 
-    gpio_write_pin(AUDIO_GPIO, LOW);
+    gpio_write_pin(CH1_GPIO, LOW);
+    gpio_write_pin(CH2_GPIO, LOW);
+
 }
 }
 
@@ -211,6 +217,10 @@ static void display(const char *text, line_code_type mode)
 void app_main(void)
 {
     gpio_init_pin(AUDIO_GPIO, OUTPUT, DRV_20MA);
+    gpio_init_pin(CH1_GPIO, OUTPUT, DRV_20MA);
+    gpio_init_pin(CH2_GPIO, OUTPUT, DRV_20MA);
+    
+
     timer_init();
 
     char message[] = "G30";
@@ -218,9 +228,11 @@ void app_main(void)
     while (1)
     {
         
-        transmit(message, MANCHESTER);
-        timer_delay_us(1000000U);
-       // display(message , P_NRZ);
+        transmit(message, NRZ);
+       //display(message , NRZ);
+       //display(message , MANCHESTER);
+    timer_delay_us(1000000U);
+
        // vTaskDelay(pdMS_TO_TICKS(2000));
        //timer_delay_us(5000U);
     }

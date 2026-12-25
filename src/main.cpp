@@ -2,25 +2,27 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <esp_timer.h>
-#include <driver/gpio.h>
+#include <HardwareTimer.h>
 
 // =============================================================================
-// Hardware Pin Configuration (DOIT ESP32 DevKit V1 — all pins on RIGHT side)
+// Hardware Pin Configuration (STM32F103C8T6 Blue Pill — all on the SAME side)
+//   OLED I2C1 : PB6 (SCL), PB7 (SDA), 3.3V, GND
+//   Inputs    : PB12 (CH1), PB13 (CH2)
+//   Button    : PB14 (optional push button to GND, active LOW)
 // =============================================================================
-static constexpr gpio_num_t CH1_PIN     = GPIO_NUM_19;  // Channel 1 input (0V / 3.3V)
-static constexpr gpio_num_t CH2_PIN     = GPIO_NUM_18;  // Channel 2 input (0V / 3.3V)
-static constexpr int        I2C_SDA_PIN = 21;           // OLED SDA
-static constexpr int        I2C_SCL_PIN = 22;           // OLED SCL
-static constexpr int        BUTTON_PIN  = 0;            // Onboard BOOT button (active LOW)
+static constexpr uint32_t CH1_PIN       = PB12;  // Channel 1 input (0V / 3.3V)
+static constexpr uint32_t CH2_PIN       = PB13;  // Channel 2 input (0V / 3.3V)
+static constexpr PinName  CH1_PIN_NAME  = PB_12; // Fast-read PinName for ISR
+static constexpr PinName  CH2_PIN_NAME  = PB_13; // Fast-read PinName for ISR
+static constexpr uint32_t BUTTON_PIN    = PB14;  // Optional HOLD / Timebase button (active LOW)
 
 // =============================================================================
 // Software-Only Mock Signal Mode (no jumper wires required)
 //   Set to 1 : Display simulated +3.3V <-> -3.3V square wave directly on OLED
-//   Set to 0 : Read real hardware inputs on D19 (CH1) and D18 (CH2)
+//   Set to 0 : Read real hardware inputs on PB12 (CH1) and PB13 (CH2)
 // =============================================================================
 #define USE_MOCK_SIGNAL 0
-static constexpr uint64_t MOCK_HALF_PERIOD_US = 200000ULL; // 200 ms per half-cycle (2.5 Hz)
+static constexpr uint32_t MOCK_HALF_PERIOD_US = 200000UL; // 200 ms per half-cycle (2.5 Hz)
 
 // =============================================================================
 // OLED Display Configuration (0.96" 128x64 SSD1306 I2C)
@@ -50,15 +52,15 @@ static constexpr uint32_t BTN_LONG_PRESS_MS = 600;
 // Timebase Presets (Aligned to 300 ms bit period / 150 ms Manchester half-bit)
 // =============================================================================
 struct TimebasePreset {
-    uint64_t    sampleUs;  // Microseconds per pixel column
+    uint32_t    sampleUs;  // Microseconds per pixel column
     const char *divLabel;  // Time per 20-pixel division shown in header
 };
 
 static constexpr TimebasePreset TIMEBASES[] = {
-    {  7500ULL, "150ms" }, //  7.5 ms/px -> 0.5 bits/div (~2.5 bits on screen, zoomed in)
-    { 15000ULL, "300ms" }, // 15.0 ms/px -> 1.0 bit/div  (~5.1 bits on screen, default)
-    { 30000ULL, "600ms" }, // 30.0 ms/px -> 2.0 bits/div (~10.2 bits / >1 byte on screen)
-    { 60000ULL, " 1.2s" }, // 60.0 ms/px -> 4.0 bits/div (~20.4 bits / ~2.5 bytes on screen)
+    {  7500UL, "150ms" }, //  7.5 ms/px -> 0.5 bits/div (~2.5 bits on screen, zoomed in)
+    { 15000UL, "300ms" }, // 15.0 ms/px -> 1.0 bit/div  (~5.1 bits on screen, default)
+    { 30000UL, "600ms" }, // 30.0 ms/px -> 2.0 bits/div (~10.2 bits / >1 byte on screen)
+    { 60000UL, " 1.2s" }, // 60.0 ms/px -> 4.0 bits/div (~20.4 bits / ~2.5 bytes on screen)
 };
 static constexpr size_t NUM_TIMEBASES = sizeof(TIMEBASES) / sizeof(TIMEBASES[0]);
 
@@ -66,21 +68,20 @@ static constexpr size_t NUM_TIMEBASES = sizeof(TIMEBASES) / sizeof(TIMEBASES[0])
 // Global State
 // =============================================================================
 static Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
-static esp_timer_handle_t sampleTimer = nullptr;
-static portMUX_TYPE sampleMux = portMUX_INITIALIZER_UNLOCKED;
+static HardwareTimer    sampleTimer(TIM2);
 
-static int8_t   waveBuffer[PLOT_WIDTH] = {0}; // Ring buffer: -1 (-3.3V), 0 (0V), +1 (+3.3V)
-static int      writeIndex             = 0;
-static uint8_t  latestCh1              = 0;
-static uint8_t  latestCh2              = 0;
-static int8_t   latestDiff             = 0;
-static bool     isPaused               = false;
-static size_t   timebaseIdx            = 1;    // Default: 15 ms/px (300 ms/div)
-static uint64_t activeSampleUs         = TIMEBASES[1].sampleUs;
+static volatile int8_t   waveBuffer[PLOT_WIDTH] = {0}; // Ring buffer: -1 (-3.3V), 0 (0V), +1 (+3.3V)
+static volatile int      writeIndex             = 0;
+static volatile uint8_t  latestCh1              = 0;
+static volatile uint8_t  latestCh2              = 0;
+static volatile int8_t   latestDiff             = 0;
+static volatile bool     isPaused               = false;
+static size_t            timebaseIdx            = 1;   // Default: 15 ms/px (300 ms/div)
+static volatile uint32_t activeSampleUs         = TIMEBASES[1].sampleUs;
 
 #if USE_MOCK_SIGNAL
-static uint64_t mockElapsedUs = 0;
-static bool     mockHighState = true; // true: +3.3V (CH1=H, CH2=L), false: -3.3V (CH1=L, CH2=H)
+static volatile uint32_t mockElapsedUs = 0;
+static volatile bool     mockHighState = true; // true: +3.3V (CH1=H, CH2=L), false: -3.3V (CH1=L, CH2=H)
 #endif
 
 static uint32_t lastRenderMs = 0;
@@ -109,10 +110,10 @@ static uint8_t detectOledAddress()
 }
 
 // =============================================================================
-// Hardware-Timed Differential Sampling Callback
+// Hardware-Timed Differential Sampling ISR (TIM2)
 // Runs independently of OLED I2C refresh so time axis stays uniform and jitter-free
 // =============================================================================
-static void onSampleTimer(void * /*arg*/)
+static void onSampleTimer()
 {
     int ch1;
     int ch2;
@@ -127,14 +128,13 @@ static void onSampleTimer(void * /*arg*/)
         mockHighState = !mockHighState;
     }
 #else
-    // Read both digital inputs back-to-back (~50 ns skew)
-    ch1 = gpio_get_level(CH1_PIN);
-    ch2 = gpio_get_level(CH2_PIN);
+    // Read both digital inputs back-to-back via direct GPIO registers
+    ch1 = digitalReadFast(CH1_PIN_NAME);
+    ch2 = digitalReadFast(CH2_PIN_NAME);
 #endif
 
     int8_t diff = static_cast<int8_t>(ch1 - ch2);
 
-    portENTER_CRITICAL(&sampleMux);
     if (!isPaused) {
         latestCh1 = static_cast<uint8_t>(ch1);
         latestCh2 = static_cast<uint8_t>(ch2);
@@ -142,26 +142,26 @@ static void onSampleTimer(void * /*arg*/)
         waveBuffer[writeIndex] = diff;
         writeIndex = (writeIndex + 1) % PLOT_WIDTH;
     }
-    portEXIT_CRITICAL(&sampleMux);
 }
 
 static void applyTimebase(size_t idx)
 {
     timebaseIdx = idx % NUM_TIMEBASES;
-    if (sampleTimer != nullptr) {
-        esp_timer_stop(sampleTimer);
-        activeSampleUs = TIMEBASES[timebaseIdx].sampleUs;
-        esp_timer_start_periodic(sampleTimer, activeSampleUs);
-    } else {
-        activeSampleUs = TIMEBASES[timebaseIdx].sampleUs;
-    }
-    Serial.printf("Timebase: %s/div (%llu us/sample)\n",
-                  TIMEBASES[timebaseIdx].divLabel,
-                  static_cast<unsigned long long>(activeSampleUs));
+    sampleTimer.pause();
+    activeSampleUs = TIMEBASES[timebaseIdx].sampleUs;
+    sampleTimer.setOverflow(activeSampleUs, MICROSEC_FORMAT);
+    sampleTimer.refresh();
+    sampleTimer.resume();
+
+    Serial.print("Timebase: ");
+    Serial.print(TIMEBASES[timebaseIdx].divLabel);
+    Serial.print("/div (");
+    Serial.print(activeSampleUs);
+    Serial.println(" us/sample)");
 }
 
 // =============================================================================
-// BOOT Button Handler
+// Optional External Button Handler (PB14 -> GND)
 //   Short press       : Toggle RUN / HOLD (freeze waveform on screen)
 //   Long press (0.6s) : Cycle horizontal timebase speed
 // =============================================================================
@@ -188,10 +188,11 @@ static void handleButton()
             longHandled = false;
         } else if (!longHandled) {
             // Short press released -> toggle HOLD/RUN
-            portENTER_CRITICAL(&sampleMux);
+            noInterrupts();
             isPaused = !isPaused;
-            portEXIT_CRITICAL(&sampleMux);
-            Serial.println(isPaused ? "State: HOLD" : "State: RUN");
+            bool pausedNow = isPaused;
+            interrupts();
+            Serial.println(pausedNow ? "State: HOLD" : "State: RUN");
         }
     }
 
@@ -213,7 +214,7 @@ static void renderOscilloscope()
     bool    paused;
 
     // Atomically copy the rolling buffer oldest -> newest
-    portENTER_CRITICAL(&sampleMux);
+    noInterrupts();
     int startIdx = writeIndex;
     for (int i = 0; i < PLOT_WIDTH; i++) {
         snapshot[i] = waveBuffer[(startIdx + i) % PLOT_WIDTH];
@@ -222,7 +223,7 @@ static void renderOscilloscope()
     ch2Val  = latestCh2;
     diffVal = latestDiff;
     paused  = isPaused;
-    portEXIT_CRITICAL(&sampleMux);
+    interrupts();
 
     display.clearDisplay();
     display.setTextSize(1);
@@ -239,8 +240,10 @@ static void renderOscilloscope()
         display.print(" 0.0V");
     }
 
+    char chStr[10];
+    snprintf(chStr, sizeof(chStr), "1:%c 2:%c", ch1Val ? 'H' : 'L', ch2Val ? 'H' : 'L');
     display.setCursor(33, 1);
-    display.printf("1:%c 2:%c", ch1Val ? 'H' : 'L', ch2Val ? 'H' : 'L');
+    display.print(chStr);
 
 #if USE_MOCK_SIGNAL
     display.setCursor(77, 1);
@@ -319,34 +322,33 @@ void setup()
 {
     Serial.begin(115200);
     delay(100);
-    Serial.println("\n=== ESP32 Differential Oscilloscope (CH1 - CH2) ===");
-    Serial.printf("CH1: GPIO%d | CH2: GPIO%d | OLED I2C: SDA=GPIO%d, SCL=GPIO%d\n",
-                  static_cast<int>(CH1_PIN), static_cast<int>(CH2_PIN),
-                  I2C_SDA_PIN, I2C_SCL_PIN);
+    Serial.println("\n=== STM32 Blue Pill Differential Oscilloscope (CH1 - CH2) ===");
+    Serial.println("CH1: PB12 | CH2: PB13 | OLED I2C1: SCL=PB6, SDA=PB7 | Button: PB14");
 
     // Internal pull-downs ensure floating/unplugged inputs read a clean 0V
-    pinMode(static_cast<uint8_t>(CH1_PIN), INPUT_PULLDOWN);
-    pinMode(static_cast<uint8_t>(CH2_PIN), INPUT_PULLDOWN);
+    pinMode(CH1_PIN, INPUT_PULLDOWN);
+    pinMode(CH2_PIN, INPUT_PULLDOWN);
     pinMode(BUTTON_PIN, INPUT_PULLUP);
 
 #if USE_MOCK_SIGNAL
-    Serial.println("Mode: SOFTWARE MOCK (+3.3V <-> -3.3V, 2.5 Hz). Set USE_MOCK_SIGNAL to 0 for live D19/D18 inputs.");
+    Serial.println("Mode: SOFTWARE MOCK (+3.3V <-> -3.3V, 2.5 Hz). Set USE_MOCK_SIGNAL to 0 for live PB12/PB13 inputs.");
 #else
-    Serial.println("Mode: LIVE INPUTS on D19 (CH1) and D18 (CH2).");
+    Serial.println("Mode: LIVE INPUTS on PB12 (CH1) and PB13 (CH2).");
 #endif
 
-    // Initialize I2C at 400 kHz fast mode for smooth OLED updates
-    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    // Initialize hardware I2C1 (PB6 = SCL, PB7 = SDA) at 400 kHz fast mode
+    Wire.begin();
     Wire.setClock(400000);
 
     uint8_t oledAddr = detectOledAddress();
     if (oledAddr == 0) {
-        Serial.println("ERROR: No SSD1306 OLED found on I2C (0x3C or 0x3D). Check SDA/SCL/VCC/GND.");
+        Serial.println("ERROR: No SSD1306 OLED found on I2C1 (0x3C or 0x3D). Check PB6/PB7/3.3V/GND.");
         while (true) {
             delay(1000);
         }
     }
-    Serial.printf("SSD1306 OLED detected at 0x%02X\n", oledAddr);
+    Serial.print("SSD1306 OLED detected at 0x");
+    Serial.println(oledAddr, HEX);
 
     if (!display.begin(SSD1306_SWITCHCAPVCC, oledAddr)) {
         Serial.println("ERROR: SSD1306 allocation/init failed.");
@@ -355,17 +357,11 @@ void setup()
         }
     }
 
-    // Start hardware-timed periodic sampler
-    esp_timer_create_args_t timerArgs = {};
-    timerArgs.callback        = &onSampleTimer;
-    timerArgs.arg             = nullptr;
-    timerArgs.dispatch_method = ESP_TIMER_TASK;
-    timerArgs.name            = "scope_sampler";
-
-    ESP_ERROR_CHECK(esp_timer_create(&timerArgs, &sampleTimer));
+    // Start hardware-timed periodic sampler on TIM2
+    sampleTimer.attachInterrupt(onSampleTimer);
     applyTimebase(timebaseIdx);
 
-    Serial.println("Controls (BOOT button): Short press = HOLD/RUN, Long press = Change timebase");
+    Serial.println("Controls (PB14 -> GND): Short press = HOLD/RUN, Long press = Change timebase");
     renderOscilloscope();
 }
 

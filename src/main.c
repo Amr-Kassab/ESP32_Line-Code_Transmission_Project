@@ -5,6 +5,7 @@
 #include "gpio_interface.h"
 #include "timer_interface.h"
 #include "oled_scope.h"
+#include "uart_ber.h"
 
 char message[] = "G30";
 
@@ -14,7 +15,7 @@ char message[] = "G30";
 #define OLED_SDA_GPIO       21
 #define OLED_SCL_GPIO       22
 
-#define BR_PERIOD           20000U          // audio bit period in us (20 ms)
+#define BR_PERIOD           60000U          // audio bit period in us (20 ms)
 #define BR_HALF_PERIOD      (BR_PERIOD/2U)  // 10 ms
 #define DISPLAY_PERIOD_MS   300U            // display bit period in ms
 #define DISPLAY_HALF_P_MS   (DISPLAY_PERIOD_MS/2U) // 150 ms
@@ -227,12 +228,15 @@ void app_main(void)
 
     timer_init();
     oled_scope_init(OLED_SDA_GPIO, OLED_SCL_GPIO);
+    uart_ber_init();
 
     TaskHandle_t displayhandle   = NULL;
+    TaskHandle_t uartberhandle   = NULL;
     TaskHandle_t oledscopehandle = NULL;
     TaskHandle_t transmithandle  = NULL;
 
     xTaskCreatePinnedToCore(displayTask,     "Display",   4096, (void *)message, 3, &displayhandle,   0);
+    xTaskCreatePinnedToCore(uart_ber_task,   "UartBer",   4096, NULL,            2, &uartberhandle,   0);
     xTaskCreatePinnedToCore(oled_scope_task, "OledScope", 4096, NULL,            1, &oledscopehandle, 0);
     xTaskCreatePinnedToCore(transmitTask,    "Transmit",  4096, (void *)message, 5, &transmithandle,  1);
 }
